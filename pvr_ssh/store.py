@@ -8,6 +8,8 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 
+from . import secure
+
 AUTH_KEY = "key"          # ключ из файла
 AUTH_TOKEN = "token"      # Рутокен / PKCS#11-токен
 AUTH_PASSWORD = "password"  # пароль, спрашивается при каждом входе
@@ -66,6 +68,7 @@ class Store:
         self.path = path or os.path.join(app_dir(), "hosts.json")
         self.settings: dict = {"winbox": "", "font_size": 11}
         self.hosts: list[Host] = []
+        self.encrypted = False
         self.load()
 
     def load(self):
@@ -80,8 +83,14 @@ class Store:
             try:
                 with open(p, encoding="utf-8") as f:
                     data = json.load(f)
+                if isinstance(data, dict) and "pvr_enc" in data:       # зашифрованный файл (DPAPI)
+                    data = json.loads(secure.unprotect(data).decode("utf-8"))
+                    self.encrypted = True
+                else:
+                    self.encrypted = False                            # старый открытый файл — зашифруется при сохранении
                 break
             except (OSError, ValueError):
+                data = None
                 continue
         if data is None:                       # оба файла испорчены — откладываем их в сторону, ничего не теряем
             stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -92,12 +101,17 @@ class Store:
         self.settings.update(data.get("settings", {}))
         known = {f for f in Host.__dataclass_fields__}
         self.hosts = [Host(**{k2: v for k2, v in h.items() if k2 in known}) for h in data.get("hosts", [])]
+        if not self.encrypted and secure.available() and os.path.exists(self.path):
+            self.save()                                               # перевод открытого файла в зашифрованный
 
     def save(self):
         tmp = self.path + ".tmp"
+        plain = json.dumps({"settings": self.settings, "hosts": [asdict(h) for h in self.hosts]},
+                           ensure_ascii=False, indent=2)
+        enc = secure.protect(plain.encode("utf-8"))
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"settings": self.settings, "hosts": [asdict(h) for h in self.hosts]}, f,
-                      ensure_ascii=False, indent=2)
+            f.write(json.dumps(enc) if enc else plain)
+        self.encrypted = bool(enc)
         os.replace(tmp, self.path)
         try:
             shutil.copy2(self.path, self.path + ".bak")        # резервная копия — если основной файл испортится
