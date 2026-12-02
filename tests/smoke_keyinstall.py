@@ -11,6 +11,7 @@ app = QtWidgets.QApplication(sys.argv)
 app.setStyleSheet(theme.QSS)
 log = []
 QtWidgets.QInputDialog.getText = staticmethod(lambda *a, **k: ("12345678", True))
+QtWidgets.QInputDialog.getItem = staticmethod(lambda p, t, txt, items, *a, **k: (items[-1], True))   # «Все сразу»
 QtWidgets.QMessageBox.question = staticmethod(lambda *a, **k: (log.append(("Q", a[2])), QtWidgets.QMessageBox.Yes)[1])
 for n in ("information", "warning", "critical"):
     setattr(QtWidgets.QMessageBox, n, staticmethod(lambda *a, n=n, **k: log.append((n, a[2]))))

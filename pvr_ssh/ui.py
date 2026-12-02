@@ -117,6 +117,22 @@ class HostDialog(QtWidgets.QDialog):
         bl.addLayout(kr)
         self.r_tok = QtWidgets.QRadioButton("Рутокен (ключ на токене, PIN спрашивается один раз за запуск)")
         bl.addWidget(self.r_tok)
+        tr = QtWidgets.QHBoxLayout()
+        tr.addSpacing(24)
+        tr.addWidget(QtWidgets.QLabel("Какой Рутокен:", objectName="muted"))
+        self.e_tok = QtWidgets.QComboBox()
+        self.e_tok.addItem("Автоматически — найти токен с ключом", "|")
+        try:
+            for t, k in get_lib(store).keys_everywhere(TOKEN_LABEL):
+                self.e_tok.addItem(f"{t.title} · {rt.fingerprint(k)[:19]}…", f"{rt.fingerprint(k)}|{t.serial}")
+        except Exception:  # noqa: BLE001
+            pass
+        cur = f"{self.h.token_fp}|{self.h.token_serial}"
+        if self.h.token_fp and self.e_tok.findData(cur) < 0:
+            self.e_tok.addItem(f"Рутокен № {self.h.token_serial or '?'} (не вставлен)", cur)
+        self.e_tok.setCurrentIndex(max(0, self.e_tok.findData(cur)))
+        tr.addWidget(self.e_tok, 1)
+        bl.addLayout(tr)
         self.r_pwd = QtWidgets.QRadioButton("Пароль (спрашивается при каждом входе, не сохраняется)")
         bl.addWidget(self.r_pwd)
         {AUTH_KEY: self.r_key, AUTH_TOKEN: self.r_tok, AUTH_PASSWORD: self.r_pwd}.get(self.h.auth, self.r_key).setChecked(True)
@@ -163,6 +179,7 @@ class HostDialog(QtWidgets.QDialog):
         h.kind = KIND_MIKROTIK if self.e_mt.isChecked() else KIND_SSH
         h.auth = AUTH_PASSWORD if self.r_pwd.isChecked() else (AUTH_TOKEN if self.r_tok.isChecked() else AUTH_KEY)
         h.key_path = self.e_key.text().strip()
+        h.token_fp, h.token_serial = (self.e_tok.currentData() or "|").split("|", 1)
         h.sftp = self.e_sftp.isChecked() and h.kind != KIND_MIKROTIK
         h.note = self.e_note.text().strip()
         self.store.upsert(h)
@@ -171,32 +188,27 @@ class HostDialog(QtWidgets.QDialog):
 
 # ======================================================================= сессия
 # ======================================================================= Рутокен
-TOKEN: rt.Token | None = None
+LIB: rt.Library | None = None
 TOKEN_LABEL = "PVR-SSH"
 
 
-def get_token(store: Store) -> rt.Token:
-    global TOKEN
-    lib = store.settings.get("pkcs11_lib") or rt.default_lib()
-    if TOKEN is None or TOKEN.lib_path != lib:
-        if TOKEN is not None:
-            TOKEN.logout()
-        TOKEN = rt.Token(lib)
-    return TOKEN
+def get_lib(store: Store) -> rt.Library:
+    global LIB
+    path = store.settings.get("pkcs11_lib") or rt.default_lib()
+    if LIB is None or LIB.lib_path != path:
+        if LIB is not None:
+            LIB.logout_all()
+        LIB = rt.Library(path)
+    return LIB
 
 
-def token_login(parent, store: Store) -> bool:
-    """Спросить PIN, если ещё не вошли. True — вход выполнен."""
-    t = get_token(store)
+def token_login(parent, t: rt.Token) -> bool:
+    """Спросить PIN этого токена, если ещё не вошли. True — вход выполнен."""
     if t.logged_in:
         return True
-    info = t.present()
-    if info is None:
-        QtWidgets.QMessageBox.warning(parent, "Рутокен", t.load_error or "Рутокен не вставлен")
-        return False
     hint = t.pin_hint()
     while True:
-        txt = f"PIN пользователя Рутокена «{info['label'] or info['model']}» (№ {info['serial']}):"
+        txt = f"PIN пользователя: {t.title}"
         if hint:
             txt += f"\n\n⚠ {hint}"
         pin, ok = QtWidgets.QInputDialog.getText(parent, "Рутокен — PIN", txt, QtWidgets.QLineEdit.Password)
@@ -207,23 +219,57 @@ def token_login(parent, store: Store) -> bool:
             return True
         except rt.TokenError as e:
             if e.rv == 0xA4:
-                QtWidgets.QMessageBox.critical(parent, "Рутокен", str(e))
+                QtWidgets.QMessageBox.critical(parent, "Рутокен", f"{t.title}: {e}")
                 return False
             hint = f"{e}. {t.pin_hint()}".strip(". ")
 
 
-def token_pkey(parent, store: Store):
-    if not token_login(parent, store):
+def choose_token(parent, tokens: list, title: str, text: str, allow_all: bool = False):
+    """Выбор токена из нескольких. -> токен, 'all' или None."""
+    if len(tokens) == 1 and not allow_all:
+        return tokens[0]
+    items = [t.title for t in tokens] + (["Все сразу"] if allow_all and len(tokens) > 1 else [])
+    if len(items) == 1:
+        return tokens[0]
+    it, ok = QtWidgets.QInputDialog.getItem(parent, title, text, items, 0, False)
+    if not ok:
         return None
-    t = get_token(store)
+    return "all" if it == "Все сразу" else tokens[items.index(it)]
+
+
+def token_candidates(parent, store: Store, h: Host | None):
+    """Ключи PVR-SSH на всех вставленных токенах; привязанный к серверу — первым.
+    -> [(токен, ключ)] или None (с сообщением), если ключей нет."""
+    L = get_lib(store)
+    found = L.keys_everywhere(TOKEN_LABEL)
+    if not found:
+        msg = L.load_error or ("Рутокен не вставлен" if not L.devices() else
+                               f"Ни на одном вставленном Рутокене нет SSH-ключа «{TOKEN_LABEL}».\n"
+                               "Создайте его: кнопка «Рутокен» в шапке → «Создать SSH-ключ на токене».")
+        QtWidgets.QMessageBox.warning(parent, "Рутокен", msg)
+        return None
+    if h and h.token_fp:
+        bound = [c for c in found if rt.fingerprint(c[1]) == h.token_fp]
+        if not bound:
+            r = QtWidgets.QMessageBox.question(
+                parent, "Рутокен", f"К серверу «{h.name}» привязан Рутокен № {h.token_serial or '?'}, а он не вставлен.\n\n"
+                "Попробовать ключи на других вставленных Рутокенах?")
+            if r != QtWidgets.QMessageBox.Yes:
+                return None
+        found = bound + [c for c in found if c not in bound]
+    return found
+
+
+def token_pkey(parent, t: rt.Token):
+    """Ключ PVR-SSH конкретного токена, с входом по PIN. -> TokenRSAKey или None."""
+    if not token_login(parent, t):
+        return None
     try:
         k = t.find_key(TOKEN_LABEL)
     except rt.TokenError as e:
-        QtWidgets.QMessageBox.warning(parent, "Рутокен", str(e))
+        QtWidgets.QMessageBox.warning(parent, "Рутокен", f"{t.title}: {e}")
         return None
     if not k or k["priv"] is None:
-        QtWidgets.QMessageBox.warning(parent, "Рутокен", f"На токене нет SSH-ключа «{TOKEN_LABEL}».\n"
-                                      "Создайте его: кнопка «Рутокен» в шапке → «Создать SSH-ключ на токене».")
         return None
     return rt.TokenRSAKey(t, k)
 
@@ -266,10 +312,18 @@ class Session(QtWidgets.QWidget):
             password = pw
         pkey = None
         if h.auth == AUTH_TOKEN:
-            pkey = token_pkey(self, self.store)
+            if not getattr(self, "_cands", None):
+                self._cands = token_candidates(self, self.store, h) or []
+                if not self._cands:
+                    return self._show("Вход по Рутокену: ключ не найден")
+            t, _k = self._cands.pop(0)
+            pkey = token_pkey(self, t)
             if pkey is None:
-                return self._show("Вход по Рутокену отменён или ключ не найден")
-        self._show(f"Подключение к {h.address()}…")
+                self._cands = []
+                return self._show("Вход по Рутокену отменён")
+            self._cur_token = t
+        self._show(f"Подключение к {h.address()}…" + (f"<br><span style='font-size:12px'>{self._cur_token.title}</span>"
+                                                       if h.auth == AUTH_TOKEN else ""))
 
         def work():
             try:
@@ -284,6 +338,9 @@ class Session(QtWidgets.QWidget):
         self.msg.show()
 
     def _failed(self, e):
+        if isinstance(e, conn.AuthRejected) and self.host.auth == AUTH_TOKEN and getattr(self, "_cands", None):
+            return self.start()                     # этот Рутокен не подошёл — пробуем следующий
+        self._cands = []
         if isinstance(e, conn.NeedPassphrase):
             pp, ok = QtWidgets.QInputDialog.getText(self, self.host.name, "Парольная фраза ключа:",
                                                     QtWidgets.QLineEdit.Password)
@@ -296,6 +353,13 @@ class Session(QtWidgets.QWidget):
     def _connected(self, cli):
         self.cli = cli
         self.msg.hide()
+        self._cands = []
+        if self.host.auth == AUTH_TOKEN and getattr(self, "_cur_token", None):
+            k = self._cur_token.find_key(TOKEN_LABEL)
+            fp = rt.fingerprint(k) if k else ""
+            if fp and (self.host.token_fp != fp or self.host.token_serial != self._cur_token.serial):
+                self.host.token_fp, self.host.token_serial = fp, self._cur_token.serial   # запоминаем, каким токеном вошли
+                self.store.upsert(self.host)
         try:
             chan = cli.invoke_shell(term="xterm-256color", width=120, height=32)
         except Exception as e:  # noqa: BLE001
@@ -834,44 +898,62 @@ class MainWindow(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, "Ключ на сервер", "Сначала подключитесь к серверу (откройте вкладку с терминалом).")
             return
         h, cli = s.host, s.cli
-        k = self._token_key()
-        if not k:
+        found = get_lib(self.store).keys_everywhere(TOKEN_LABEL)
+        if not found:
             QtWidgets.QMessageBox.warning(self, "Ключ на сервер", "Рутокен не вставлен или на нём нет SSH-ключа «PVR-SSH».\n"
                                           "Вставьте токен; если ключа нет — «Рутокен» → «Создать SSH-ключ на токене».")
             return
-        line = rt.openssh_line(k, ki.TAG)
+        pick = choose_token(self, [t for t, _ in found], "Ключ на сервер",
+                            "Ключ какого Рутокена добавить на сервер?", allow_all=True)
+        if pick is None:
+            return
+        chosen = found if pick == "all" else [c for c in found if c[0] is pick]
         ros = ki.is_routeros(cli)
         try:
             user = h.user if ros else self._bg(lambda: ki.linux_user(cli), "Определяю пользователя…")
         except Exception as e:  # noqa: BLE001
             QtWidgets.QMessageBox.critical(self, "Ключ на сервер", str(e))
             return
+        what = "\n".join(f"• {t.title}: {rt.fingerprint(k)}" for t, k in chosen)
         if QtWidgets.QMessageBox.question(
                 self, "Ключ на сервер",
                 f"Добавить SSH-ключ Рутокена пользователю «{user}» на {'роутере' if ros else 'сервере'} {h.name} ({h.host})?\n\n"
-                f"Ключ: {rt.fingerprint(k)}\nСтарые ключи и пароль пока остаются.") != QtWidgets.QMessageBox.Yes:
+                f"{what}\n\nСтарые ключи и пароль пока остаются.") != QtWidgets.QMessageBox.Yes:
             return
-        try:
-            st = self._bg(lambda: ki.ros_add(cli, user, line) if ros else ki.linux_add(cli, line), "Добавляю ключ…")
-        except Exception as e:  # noqa: BLE001
-            QtWidgets.QMessageBox.critical(self, "Ключ на сервер", f"Не получилось: {e}")
-            return
-        msg = "Ключ добавлен." if st == "added" else "Этот ключ на сервере уже был."
-        # проверка входа по токену отдельным подключением
+        states = []
+        for t, k in chosen:
+            line = rt.openssh_line(k, ki.TAG)
+            try:
+                states.append(self._bg(lambda: ki.ros_add(cli, user, line) if ros else ki.linux_add(cli, line),
+                                       f"Добавляю ключ {t.title}…"))
+            except Exception as e:  # noqa: BLE001
+                QtWidgets.QMessageBox.critical(self, "Ключ на сервер", f"{t.title}: не получилось: {e}")
+                return
+        msg = "Ключ добавлен." if "added" in states else "Этот ключ на сервере уже был."
+        if len(chosen) > 1:
+            msg = f"Ключи {len(chosen)} Рутокенов на сервере."
+        # проверка входа по каждому выбранному токену отдельным подключением
         from dataclasses import replace
         th = replace(h, auth=AUTH_TOKEN, user=user)
-        pkey = token_pkey(self, self.store)
-        if pkey is None:
-            QtWidgets.QMessageBox.information(self, "Ключ на сервер", msg + "\n\nВход по Рутокену не проверен (не введён PIN). "
-                                              "Отключать пароль без проверки не предлагаю.")
-            return
-        try:
-            c2 = self._bg(lambda: conn.connect(th, pkey=pkey), "Проверяю вход по Рутокену…")
-            c2.close()
-        except Exception as e:  # noqa: BLE001
-            QtWidgets.QMessageBox.warning(self, "Ключ на сервер", msg + f"\n\nНО проверочный вход по Рутокену НЕ удался:\n{e}\n\n"
-                                          "Пароль не трогаю.")
-            return
+        ok_tok = []
+        for t, k in chosen:
+            pkey = token_pkey(self, t)
+            if pkey is None:
+                QtWidgets.QMessageBox.information(self, "Ключ на сервер", msg + f"\n\nВход по {t.title} не проверен (не введён PIN). "
+                                                  "Отключать пароль без проверки не предлагаю.")
+                return
+            try:
+                c2 = self._bg(lambda: conn.connect(th, pkey=pkey), f"Проверяю вход по {t.title}…")
+                c2.close()
+                ok_tok.append((t, k))
+            except Exception as e:  # noqa: BLE001
+                QtWidgets.QMessageBox.warning(self, "Ключ на сервер", msg + f"\n\nНО проверочный вход по {t.title} НЕ удался:\n{e}\n\n"
+                                              "Пароль не трогаю.")
+                return
+        pkey = token_pkey(self, ok_tok[0][0])
+        if h.user == user:
+            h.token_fp, h.token_serial = rt.fingerprint(ok_tok[0][1]), ok_tok[0][0].serial
+            self.store.upsert(h)
         if h.user == user and h.auth != AUTH_TOKEN:
             h.auth = AUTH_TOKEN
             self.store.upsert(h)
@@ -927,108 +1009,126 @@ class MainWindow(QtWidgets.QWidget):
                                "QToolButton::menu-indicator{image:none}")
 
     def _poll_token(self):
-        t = get_token(self.store)
-        if not t.lock.acquire(blocking=False):
+        L = get_lib(self.store)
+        if not L.lock.acquire(blocking=False):
             return
         try:
-            info = t.present()
+            devs = L.devices()
         finally:
-            t.lock.release()
-        if info is None:
-            state = ("none", t.load_error and "нет драйвера" or "не вставлен")
-            color = theme.MUT if t.load_error else theme.WARN
-        elif t.logged_in:
-            state, color = ("in", f"вход выполнен · {info['serial'][-6:]}"), theme.OK
+            L.lock.release()
+        if not devs:
+            state = ("none", "нет драйвера" if L.load_error else "не вставлен")
+            color = theme.MUT if L.load_error else theme.WARN
         else:
-            state, color = ("ok", f"вставлен · {info['serial'][-6:]}"), theme.WARN
+            n_in = sum(1 for t in devs if t.logged_in)
+            if len(devs) == 1:
+                t = devs[0]
+                state = ("one", ("вход выполнен" if t.logged_in else "вставлен") + f" · {t.serial[-6:]}")
+            else:
+                state = ("many", f"{len(devs)} шт" + (f" · вход {n_in}" if n_in else ""))
+            color = theme.OK if n_in else theme.WARN
         if state != self._tok_state:
             self._tok_state = state
             self.tok.setText(f"●  Рутокен — {state[1]}  ▾")
             self._tok_css(color)
-            self.tok.setToolTip(t.load_error or (info and f"{info['manufacturer']} {info['model']} · № {info['serial']}") or "")
+            self.tok.setToolTip(L.load_error or "\n".join(f"{t.title}{' — вход выполнен' if t.logged_in else ''}" for t in devs))
 
     def _fill_token_menu(self):
         m = self.tok_menu
         m.clear()
-        t = get_token(self.store)
-        info = t.present()
-        if info is None:
-            a = m.addAction(t.load_error or "Рутокен не вставлен")
+        L = get_lib(self.store)
+        devs = L.devices()
+        if not devs:
+            a = m.addAction(L.load_error or "Рутокен не вставлен")
             a.setEnabled(False)
             m.addSeparator()
             m.addAction("Путь к драйверу PKCS#11…", self.settings)
             return
-        a = m.addAction(f"{info['label'] or info['model']} · № {info['serial']}")
-        a.setEnabled(False)
+        for t in devs:
+            try:
+                k = t.find_key(TOKEN_LABEL)
+            except rt.TokenError:
+                k = None
+            sub = m.addMenu(f"{t.title}" + ("  ✔ вход" if t.logged_in else "") + ("  · ключ есть" if k else "  · ключа нет"))
+            if t.logged_in:
+                sub.addAction("Выйти (забыть PIN)", lambda t=t: (t.logout(), self._poll_token()))
+            else:
+                sub.addAction("Войти (ввести PIN)", lambda t=t: (token_login(self, t), self._poll_token()))
+            sub.addSeparator()
+            if k:
+                sub.addAction("Скопировать открытый ключ", lambda t=t: self._token_pub(t, copy=True))
+                sub.addAction("Сохранить открытый ключ в файл…", lambda t=t: self._token_pub(t, copy=False))
+            else:
+                sub.addAction("Создать SSH-ключ на этом токене…", lambda t=t: self._token_generate(t))
+            sub.addSeparator()
+            sub.addAction("Сменить PIN пользователя…", lambda t=t: self._token_change_pin(t))
         m.addSeparator()
-        if t.logged_in:
-            m.addAction("Выйти (забыть PIN)", lambda: (t.logout(), self._poll_token()))
-        else:
-            m.addAction("Войти (ввести PIN)", lambda: (token_login(self, self.store), self._poll_token()))
-        m.addSeparator()
-        m.addAction("Создать SSH-ключ на токене…", self._token_generate)
-        m.addAction("Скопировать открытый ключ", lambda: self._token_pub(copy=True))
-        m.addAction("Сохранить открытый ключ в файл…", lambda: self._token_pub(copy=False))
-        m.addSeparator()
-        m.addAction("Сменить PIN пользователя…", self._token_change_pin)
+        m.addAction("Создать SSH-ключ на токене…", lambda: self._token_generate(None))
 
-    def _token_key(self, need_login=False):
-        t = get_token(self.store)
-        if need_login and not token_login(self, self.store):
-            return None
+    def _token_generate(self, t):
+        L = get_lib(self.store)
+        if t is None:
+            devs = L.devices()
+            if not devs:
+                QtWidgets.QMessageBox.warning(self, "Рутокен", L.load_error or "Рутокен не вставлен")
+                return
+            t = choose_token(self, devs, "Создать SSH-ключ", "На каком Рутокене создать SSH-ключ?")
+            if t is None:
+                return
         try:
-            return t.find_key(TOKEN_LABEL)
+            k = t.find_key(TOKEN_LABEL)
         except rt.TokenError as e:
-            QtWidgets.QMessageBox.warning(self, "Рутокен", str(e))
-            return None
-
-    def _token_generate(self):
-        k = self._token_key()
+            QtWidgets.QMessageBox.warning(self, "Рутокен", f"{t.title}: {e}")
+            return
         if k:
-            QtWidgets.QMessageBox.information(self, "Рутокен", f"SSH-ключ «{TOKEN_LABEL}» уже есть на токене:\n"
+            QtWidgets.QMessageBox.information(self, "Рутокен", f"На {t.title} SSH-ключ «{TOKEN_LABEL}» уже есть:\n"
                                               f"{rt.fingerprint(k)}\n\nВторой создавать не нужно.")
             return
         r = QtWidgets.QMessageBox.question(
             self, "Создать SSH-ключ на токене",
-            f"На Рутокене будет создан ключ RSA-2048 с именем «{TOKEN_LABEL}».\n\n"
+            f"На {t.title} будет создан ключ RSA-2048 с именем «{TOKEN_LABEL}».\n\n"
             "• Закрытая часть создаётся внутри токена и никогда его не покидает — скопировать её нельзя.\n"
             "• Уже записанные на токене подписи и сертификаты (ЭЦП) не затрагиваются, форматирование НЕ выполняется.\n"
-            "• Нужен PIN пользователя.\n\nСоздать?")
-        if r != QtWidgets.QMessageBox.Yes or not token_login(self, self.store):
+            "• Нужен PIN пользователя этого токена.\n\nСоздать?")
+        if r != QtWidgets.QMessageBox.Yes or not token_login(self, t):
             return
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            k = get_token(self.store).generate_rsa(TOKEN_LABEL)
+            k = t.generate_rsa(TOKEN_LABEL)
         except (rt.TokenError, ValueError) as e:
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.critical(self, "Рутокен", f"Не удалось создать ключ: {e}")
             return
         QtWidgets.QApplication.restoreOverrideCursor()
-        QtWidgets.QApplication.clipboard().setText(rt.openssh_line(k, "rutoken-pvr-ssh"))
-        QtWidgets.QMessageBox.information(self, "Рутокен", f"Ключ создан: {rt.fingerprint(k)}\n\n"
-                                          "Открытый ключ скопирован в буфер обмена — его добавляют на серверы.")
+        QtWidgets.QApplication.clipboard().setText(rt.openssh_line(k, f"rutoken-pvr-ssh-{t.serial}"))
+        QtWidgets.QMessageBox.information(self, "Рутокен", f"Ключ создан на {t.title}: {rt.fingerprint(k)}\n\n"
+                                          "Открытый ключ скопирован в буфер обмена — его добавляют на серверы "
+                                          "(или кнопкой «Ключ Рутокена на сервер»).")
         self._poll_token()
 
-    def _token_pub(self, copy: bool):
-        k = self._token_key()
-        if not k:
-            QtWidgets.QMessageBox.information(self, "Рутокен", f"На токене нет ключа «{TOKEN_LABEL}». Сначала создайте его.")
+    def _token_pub(self, t, copy: bool):
+        try:
+            k = t.find_key(TOKEN_LABEL)
+        except rt.TokenError as e:
+            QtWidgets.QMessageBox.warning(self, "Рутокен", f"{t.title}: {e}")
             return
-        line = rt.openssh_line(k, "rutoken-pvr-ssh")
+        if not k:
+            QtWidgets.QMessageBox.information(self, "Рутокен", f"На {t.title} нет ключа «{TOKEN_LABEL}». Сначала создайте его.")
+            return
+        line = rt.openssh_line(k, ki.TAG)
         if copy:
             QtWidgets.QApplication.clipboard().setText(line)
-            self.sb.setText(f"Открытый ключ Рутокена скопирован · {rt.fingerprint(k)}")
+            self.sb.setText(f"Открытый ключ {t.title} скопирован · {rt.fingerprint(k)}")
             return
-        start = os.path.join(KEYS if os.path.isdir(KEYS) else os.path.expanduser("~"), "rutoken_pvr_ssh.pub")
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Открытый ключ Рутокена", start, "*.pub")
+        start = os.path.join(KEYS if os.path.isdir(KEYS) else os.path.expanduser("~"), f"rutoken_{t.serial}.pub")
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, f"Открытый ключ {t.title}", start, "*.pub")
         if p:
             with open(p, "w", encoding="ascii", newline="\n") as f:
                 f.write(line + "\n")
             self.sb.setText(f"Сохранено: {p}")
 
-    def _token_change_pin(self):
-        t = get_token(self.store)
-        old, ok = QtWidgets.QInputDialog.getText(self, "Сменить PIN", "Текущий PIN пользователя:", QtWidgets.QLineEdit.Password)
+    def _token_change_pin(self, t):
+        old, ok = QtWidgets.QInputDialog.getText(self, "Сменить PIN", f"{t.title}\nТекущий PIN пользователя:", QtWidgets.QLineEdit.Password)
         if not ok:
             return
         new, ok = QtWidgets.QInputDialog.getText(self, "Сменить PIN", "Новый PIN (от 6 символов):", QtWidgets.QLineEdit.Password)
@@ -1047,8 +1147,8 @@ class MainWindow(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, "Сменить PIN", str(e))
 
     def closeEvent(self, e):
-        if TOKEN is not None:
-            TOKEN.logout()
+        if LIB is not None:
+            LIB.logout_all()
         for i in range(self.tabs.count()):
             self.tabs.widget(i).shutdown()
         super().closeEvent(e)

@@ -23,6 +23,10 @@ class HostKeyChanged(ConnError):
     pass
 
 
+class AuthRejected(ConnError):
+    """Сервер не принял ключ/пароль (можно попробовать другой ключ)."""
+
+
 class _RememberPolicy(paramiko.MissingHostKeyPolicy):
     """Первый вход — запоминаем ключ сервера. Ключ сменился — отказ (защита от подмены)."""
 
@@ -64,6 +68,11 @@ def _connect_with_fallback(cli, kw, rsa_token: bool):
         except paramiko.AuthenticationException as e:
             last = e
             cli.close()
+        except paramiko.SSHException as e:
+            cli.close()
+            if last is not None and "pubkey algorithms" in str(e):   # сервер не умеет старый ssh-rsa — дальше пробовать нечего
+                break
+            raise
     raise last
 
 
@@ -99,7 +108,7 @@ def connect(h: Host, password: str | None = None, passphrase: str | None = None,
         what = {AUTH_KEY: "ключ", AUTH_TOKEN: "ключ с Рутокена"}.get(h.auth, "пароль")
         extra = (" — открытый ключ токена ещё не добавлен на этот сервер (меню «Рутокен» → «Скопировать открытый ключ»)"
                  if h.auth == AUTH_TOKEN else "")
-        raise ConnError(f"Сервер не принял {what} (пользователь {h.user}){extra}") from e
+        raise AuthRejected(f"Сервер не принял {what} (пользователь {h.user}){extra}") from e
     except (socket.timeout, TimeoutError) as e:
         cli.close()
         raise ConnError(f"Нет ответа от {h.host}:{h.port} (тайм-аут)") from e

@@ -40,11 +40,13 @@ class Host:
     kind: str = KIND_SSH
     note: str = ""
     sftp: bool = True
+    token_fp: str = ""        # отпечаток ключа на Рутокене, которым входили (пусто — искать на всех токенах)
+    token_serial: str = ""    # номер этого Рутокена (для подсказок)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     def key_label(self) -> str:
         if self.auth == AUTH_TOKEN:
-            return "Рутокен"
+            return f"Рутокен № {self.token_serial}" if self.token_serial else "Рутокен"
         if self.auth == AUTH_PASSWORD:
             return "пароль"
         return os.path.basename(self.key_path) if self.key_path else "ключ не задан"

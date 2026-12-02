@@ -1,7 +1,7 @@
 ﻿; Inno Setup — установщик «PVR SSH»
-; Сборка: ISCC.exe /DMyAppVersion=1.0.51 installer\pvr-ssh.iss   (запускать на Windows)
+; Сборка: ISCC.exe /DMyAppVersion=1.0.52 installer\pvr-ssh.iss   (запускать на Windows)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.51"
+  #define MyAppVersion "1.0.52"
 #endif
 #define MyAppName "PVR SSH"
 #define MyPublisher "PVR · ИП Раскатов П.В."

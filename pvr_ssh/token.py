@@ -61,6 +61,7 @@ CKA_MODULUS, CKA_MODULUS_BITS, CKA_PUBLIC_EXPONENT, CKA_EXTRACTABLE = 0x120, 0x1
 CKK_RSA = 0
 CKM_RSA_PKCS_KEY_PAIR_GEN, CKM_RSA_PKCS = 0x0, 0x1
 CKF_USER_PIN_COUNT_LOW, CKF_USER_PIN_FINAL_TRY, CKF_USER_PIN_LOCKED = 0x10000, 0x20000, 0x40000
+CKF_TOKEN_INITIALIZED = 0x400
 
 ERRORS = {
     0xA0: "Неверный PIN", 0xA4: "PIN заблокирован (слишком много неверных попыток)", 0xA2: "Недопустимая длина PIN",
@@ -127,25 +128,21 @@ class _Tmpl:
         self.arr, self.n = arr, len(items)
 
 
-class Token:
-    """Один процесс — один экземпляр. Все вызовы под замком."""
+class Library:
+    """Драйвер PKCS#11 (один на процесс) и все вставленные токены. Токены различаются по серийному номеру."""
 
     def __init__(self, lib_path: str | None = None):
         self.lib_path = lib_path or default_lib()
         self.lib = None
         self.lock = threading.RLock()
-        self.slot: int | None = None
-        self.session: int | None = None
-        self.logged_in = False
         self.load_error = ""
+        self.tokens: dict[str, "Token"] = {}
 
-    # ---------- низкий уровень ----------
     def _load(self):
         if self.lib is not None:
             return True
         try:
-            loader = ctypes.CDLL
-            self.lib = loader(self.lib_path)
+            self.lib = ctypes.CDLL(self.lib_path)
             rv = self.lib.C_Initialize(None)
             if rv not in (0, CKR_CRYPTOKI_ALREADY_INITIALIZED):
                 raise TokenError(rv, "C_Initialize")
@@ -157,6 +154,83 @@ class Token:
                                f"Установите «Драйверы Рутокен для Windows». [{e}]")
             return False
 
+    def devices(self) -> list["Token"]:
+        """Все вставленные токены (по порядку слотов). Быстро — можно звать раз в 2–3 с."""
+        with self.lock:
+            if not self._load():
+                return []
+            n = CK_ULONG(0)
+            if self.lib.C_GetSlotList(ctypes.c_ubyte(1), None, ctypes.byref(n)) != 0:
+                return []
+            slots = (CK_SLOT_ID * max(n.value, 1))()
+            if n.value and self.lib.C_GetSlotList(ctypes.c_ubyte(1), slots, ctypes.byref(n)) != 0:
+                return []
+            seen, out = set(), []
+            dec = lambda b: bytes(b).decode("utf-8", "replace").strip()  # noqa: E731
+            for i in range(n.value):
+                ti = CK_TOKEN_INFO()
+                if self.lib.C_GetTokenInfo(CK_SLOT_ID(slots[i]), ctypes.byref(ti)) != 0:
+                    continue
+                if not (int(ti.flags) & CKF_TOKEN_INITIALIZED):     # пустой (неинициализированный) слот
+                    continue
+                serial = dec(ti.serialNumber)
+                t = self.tokens.get(serial)
+                if t is None or t.slot != slots[i]:
+                    if t is not None:
+                        t._reset()
+                    t = self.tokens[serial] = Token(self, slots[i], serial)
+                t.info = {"label": dec(ti.label), "model": dec(ti.model), "serial": serial, "flags": int(ti.flags),
+                          "slot": int(slots[i]), "manufacturer": dec(ti.manufacturerID)}
+                seen.add(serial)
+                out.append(t)
+            for serial, t in list(self.tokens.items()):
+                if serial not in seen:
+                    t._reset()
+                    del self.tokens[serial]
+            return out
+
+    def logout_all(self):
+        for t in list(self.tokens.values()):
+            t.logout()
+
+    def keys_everywhere(self, label: str) -> list[tuple["Token", dict]]:
+        """Где есть ключ с таким именем: [(токен, ключ)] — читается без PIN."""
+        res = []
+        for t in self.devices():
+            try:
+                k = t.find_key(label)
+            except TokenError:
+                continue
+            if k:
+                res.append((t, k))
+        return res
+
+
+class Token:
+    """Один токен (слот). Сессия и вход по PIN — свои у каждого токена."""
+
+    def __init__(self, library: Library, slot: int, serial: str):
+        self.L = library
+        self.slot = slot
+        self.serial = serial
+        self.info: dict = {}
+        self.session: int | None = None
+        self.logged_in = False
+
+    @property
+    def lib(self):
+        return self.L.lib
+
+    @property
+    def lock(self):
+        return self.L.lock
+
+    @property
+    def title(self) -> str:
+        i = self.info
+        name = i.get("label") or i.get("model") or "Рутокен"
+        return f"{name} № {self.serial}"
+
     def _ck(self, rv, where):
         if rv != 0:
             if rv in CKR_DEVICE_GONE:
@@ -166,38 +240,9 @@ class Token:
     def _reset(self):
         self.session = None
         self.logged_in = False
-        self.slot = None
-
-    # ---------- состояние ----------
-    def present(self) -> dict | None:
-        """Есть ли токен. -> {'label','model','serial','flags','slot'} или None. Быстро, можно звать раз в 2–3 с."""
-        with self.lock:
-            if not self._load():
-                return None
-            n = CK_ULONG(0)
-            if self.lib.C_GetSlotList(ctypes.c_ubyte(1), None, ctypes.byref(n)) != 0 or n.value == 0:
-                if self.slot is not None:
-                    self._reset()
-                return None
-            slots = (CK_SLOT_ID * n.value)()
-            if self.lib.C_GetSlotList(ctypes.c_ubyte(1), slots, ctypes.byref(n)) != 0:
-                return None
-            sid = slots[0] if self.slot is None or self.slot not in list(slots) else self.slot
-            ti = CK_TOKEN_INFO()
-            if self.lib.C_GetTokenInfo(CK_SLOT_ID(sid), ctypes.byref(ti)) != 0:
-                return None
-            if self.slot is not None and self.slot != sid:
-                self._reset()
-            self.slot = sid
-            dec = lambda b: bytes(b).decode("utf-8", "replace").strip()  # noqa: E731
-            return {"label": dec(ti.label), "model": dec(ti.model), "serial": dec(ti.serialNumber),
-                    "flags": int(ti.flags), "slot": int(sid), "manufacturer": dec(ti.manufacturerID)}
 
     def pin_hint(self) -> str:
-        info = self.present()
-        if not info:
-            return ""
-        f = info["flags"]
+        f = self.info.get("flags", 0)
         if f & CKF_USER_PIN_LOCKED:
             return "PIN заблокирован — разблокируйте токен в «Панели управления Рутокен»"
         if f & CKF_USER_PIN_FINAL_TRY:
@@ -209,7 +254,7 @@ class Token:
     def _open(self):
         if self.session is not None:
             return
-        if self.present() is None:
+        if self.serial not in {t.serial for t in self.L.devices()}:
             raise TokenError(0xE0)
         h = CK_SESSION_HANDLE()
         self._ck(self.lib.C_OpenSession(CK_SLOT_ID(self.slot), CK_ULONG(CKF_SERIAL_SESSION | CKF_RW_SESSION),
