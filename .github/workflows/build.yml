@@ -37,6 +37,7 @@ jobs:
       - name: Тесты (шифрование настроек, ввод с клавиатуры)
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
         run: |
           python tests/test_store_secure.py
           python tests/test_dpapi_windows.py
