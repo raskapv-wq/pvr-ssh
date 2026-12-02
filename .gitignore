@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+build/
+dist/
+Output/
+*.spec
+release/
+build_release/
+release_FAILED.txt
