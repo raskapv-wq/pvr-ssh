@@ -24,13 +24,33 @@ def assets() -> str:
     return os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets")
 
 
-def changelog_text() -> str:
+def _doc(name: str, missing: str) -> str:
     base = sys._MEIPASS if getattr(sys, "frozen", False) else os.path.dirname(os.path.dirname(__file__))  # type: ignore[attr-defined]
     try:
-        with open(os.path.join(base, "CHANGELOG.md"), encoding="utf-8") as f:
+        with open(os.path.join(base, name), encoding="utf-8") as f:
             return f.read()
     except OSError:
-        return "История изменений недоступна."
+        return missing
+
+
+def changelog_text() -> str:
+    return _doc("CHANGELOG.md", "История изменений недоступна.")
+
+
+def manual_sections() -> list[tuple[str, str]]:
+    """Руководство (MANUAL.md) по разделам «## …»: [(заголовок, текст)]."""
+    text = _doc("MANUAL.md", "# Руководство\n\nФайл руководства не найден.")
+    parts, title, buf = [], "Введение", []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if "".join(buf).strip():
+                parts.append((title, "\n".join(buf)))
+            title, buf = line[3:].strip(), []
+        elif not line.startswith("# "):
+            buf.append(line)
+    if "".join(buf).strip():
+        parts.append((title, "\n".join(buf)))
+    return parts
 
 
 CONTACTS = ("PVR · ИП Раскатов Павел Викторович", "1@456200.ru", updater.PAGE)
@@ -446,6 +466,10 @@ class MainWindow(QtWidgets.QWidget):
         self.b_rec.clicked.connect(self.reconnect_current)
         self.b_win = QtWidgets.QPushButton("▣ Winbox", objectName="ghost")
         self.b_win.clicked.connect(self.winbox)
+        self.b_help = QtWidgets.QPushButton("?", objectName="ghost")
+        self.b_help.setToolTip("Руководство пользователя (F1)")
+        self.b_help.setFixedWidth(40)
+        self.b_help.clicked.connect(self.manual)
         self.b_set = QtWidgets.QPushButton("⚙", objectName="ghost")
         self.b_set.setToolTip("Настройки")
         self.b_set.clicked.connect(self.settings)
@@ -458,7 +482,7 @@ class MainWindow(QtWidgets.QWidget):
         self.b_upd.clicked.connect(lambda: self.offer_update(self._upd))
         self._upd = None
         hl.addWidget(self.b_upd)
-        for b in (self.b_new, self.b_rec, self.b_key, self.b_win, self.b_set):
+        for b in (self.b_new, self.b_rec, self.b_key, self.b_win, self.b_set, self.b_help):
             hl.addWidget(b)
         self.tok = QtWidgets.QToolButton()
         self.tok.setPopupMode(QtWidgets.QToolButton.InstantPopup)
@@ -530,6 +554,7 @@ class MainWindow(QtWidgets.QWidget):
         self.statuses: dict[int, str] = {}
         # горячие клавиши
         QtGui.QShortcut(QtGui.QKeySequence("F5"), self, activated=self.reconnect_current)
+        QtGui.QShortcut(QtGui.QKeySequence("F1"), self, activated=self.manual)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+W"), self,
                         activated=lambda: self.close_tab(self.tabs.currentIndex()))
         # проверка доступности
@@ -834,6 +859,38 @@ class MainWindow(QtWidgets.QWidget):
         go.clicked.connect(do)
         d.exec()
 
+    def manual(self):
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle(f"Руководство — PVR SSH {__version__}")
+        d.resize(1000, 700)
+        v = QtWidgets.QVBoxLayout(d)
+        sp = QtWidgets.QSplitter()
+        lst = QtWidgets.QListWidget()
+        lst.setStyleSheet(f"QListWidget{{background:{theme.PANEL};border:1px solid {theme.LINE};border-radius:8px;padding:6px}}"
+                          f"QListWidget::item{{padding:7px 8px;border-radius:6px}}"
+                          f"QListWidget::item:selected{{background:{theme.ACCENT};color:#06243E}}")
+        lst.setWordWrap(True)
+        lst.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        tb = QtWidgets.QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        secs = manual_sections()
+        for title, _ in secs:
+            lst.addItem(title)
+        lst.currentRowChanged.connect(lambda i: tb.setMarkdown(f"## {secs[i][0]}\n\n{secs[i][1]}") if 0 <= i < len(secs) else None)
+        sp.addWidget(lst)
+        sp.addWidget(tb)
+        sp.setSizes([300, 700])
+        v.addWidget(sp, 1)
+        bb = QtWidgets.QHBoxLayout()
+        bb.addWidget(QtWidgets.QLabel(f"Руководство для версии {__version__} · F1 — открыть в любой момент", objectName="muted"))
+        bb.addStretch(1)
+        ok = QtWidgets.QPushButton("Закрыть", objectName="primary")
+        ok.clicked.connect(d.accept)
+        bb.addWidget(ok)
+        v.addLayout(bb)
+        lst.setCurrentRow(0)
+        d.exec()
+
     def about(self):
         d = QtWidgets.QDialog(self)
         d.setWindowTitle("О программе")
@@ -845,7 +902,9 @@ class MainWindow(QtWidgets.QWidget):
             f"<b style='font-size:20px'>PVR SSH</b> &nbsp;<span style='color:{theme.MUT}'>версия {__version__}</span><br>"
             "SSH-клиент: терминал с подсветкой, файлы (SFTP), вход по ключу и по Рутокену, MikroTik/Winbox.<br><br>"
             f"{CONTACTS[0]}<br>✉ <a style='color:{theme.ACCENT}' href='mailto:{CONTACTS[1]}'>{CONTACTS[1]}</a> &nbsp; · &nbsp;"
-            f"<a style='color:{theme.ACCENT}' href='{CONTACTS[2]}'>GitHub</a> &nbsp; · &nbsp; лицензия MIT")
+            f"<a style='color:{theme.ACCENT}' href='{CONTACTS[2]}'>GitHub</a> &nbsp; · &nbsp; лицензия MIT<br><br>"
+            f"<span style='color:{theme.OK}'>♥</span> Программа бесплатная. Если она вам помогла и вы хотите поблагодарить автора — "
+            f"напишите на <a style='color:{theme.ACCENT}' href='mailto:{CONTACTS[1]}?subject=PVR%20SSH'>{CONTACTS[1]}</a>.")
         info.setOpenExternalLinks(True)
         info.setWordWrap(True)
         top.addWidget(info, 1)

@@ -1,7 +1,7 @@
 ﻿; Inno Setup — установщик «PVR SSH»
-; Сборка: ISCC.exe /DMyAppVersion=1.0.52 installer\pvr-ssh.iss   (запускать на Windows)
+; Сборка: ISCC.exe /DMyAppVersion=1.0.53 installer\pvr-ssh.iss   (запускать на Windows)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.52"
+  #define MyAppVersion "1.0.53"
 #endif
 #define MyAppName "PVR SSH"
 #define MyPublisher "PVR · ИП Раскатов П.В."
@@ -28,7 +28,7 @@ OutputBaseFilename=PVR-SSH-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\app.ico
 WizardImageFile=wizard_large.bmp
 WizardSmallImageFile=wizard_small.bmp
-LicenseFile=..\LICENSE
+LicenseFile=..\LICENSE.ru.txt
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

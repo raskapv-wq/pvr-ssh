@@ -26,6 +26,9 @@ jobs:
           $v = (Get-Content VERSION -Raw).Trim()
           $pv = (Select-String -Path pvr_ssh\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
           if ($v -ne $pv) { Write-Error "VERSION ($v) != __version__ ($pv)"; exit 1 }
+          # правило: к каждой версии дополняется руководство и история изменений
+          if (-not (Select-String -Path MANUAL.md -SimpleMatch "Версия программы: $v" -Quiet)) { Write-Error "MANUAL.md не обновлено для версии $v"; exit 1 }
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "^## $([regex]::Escape($v)) " -Quiet)) { Write-Error "В CHANGELOG.md нет раздела $v"; exit 1 }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Зависимости
@@ -37,7 +40,7 @@ jobs:
           python tests/test_dpapi_windows.py
 
       - name: Сборка exe (PyInstaller)
-        run: python -m PyInstaller --noconfirm --clean --windowed --name "PVR-SSH" --icon assets\app.ico --add-data "assets;assets" --add-data "CHANGELOG.md;." --collect-submodules pyte -p . run.py
+        run: python -m PyInstaller --noconfirm --clean --windowed --name "PVR-SSH" --icon assets\app.ico --add-data "assets;assets" --add-data "CHANGELOG.md;." --add-data "MANUAL.md;." --collect-submodules pyte -p . run.py
 
       - name: Inno Setup
         shell: pwsh
