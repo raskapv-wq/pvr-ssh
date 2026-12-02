@@ -5,6 +5,8 @@ import threading
 
 import pyte
 from pyte import modes as pmodes
+
+DECCKM = getattr(pmodes, "DECCKM", 1 << 5)   # в pyte нет константы: частный режим 1 хранится как 1 << 5
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import highlight as hl
@@ -48,6 +50,7 @@ class TerminalWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self.chan = channel
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setAttribute(QtCore.Qt.WA_InputMethodEnabled, True)
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
         self.setCursor(QtCore.Qt.IBeamCursor)
         f = QtGui.QFont()
@@ -343,6 +346,21 @@ class TerminalWidget(QtWidgets.QWidget):
             self.send("clear\r")
 
     # ---------- клавиатура ----------
+    def inputMethodEvent(self, e):
+        # ввод через систему ввода Windows (IME, некоторые раскладки) — отправляем готовый текст
+        if e.commitString():
+            self.sel_a = self.sel_b = None
+            self.scroll = 0
+            self.send(e.commitString())
+        e.accept()
+
+    def inputMethodQuery(self, q):
+        if q == QtCore.Qt.ImEnabled:
+            return True
+        if q == QtCore.Qt.ImCursorRectangle:
+            return self._cursor_rect().toRect()
+        return super().inputMethodQuery(q)
+
     def focusNextPrevChild(self, nxt):   # Tab должен уходить в терминал, а не переключать фокус
         return False
 
@@ -359,7 +377,7 @@ class TerminalWidget(QtWidgets.QWidget):
             return self.set_font_size(self.font_.pointSize() + 1)
         if ctrl and key == QtCore.Qt.Key_Minus:
             return self.set_font_size(max(7, self.font_.pointSize() - 1))
-        app = pmodes.DECCKM in self.screen.mode
+        app = DECCKM in self.screen.mode          # режим «стрелки приложения» (mc, vim)
         arrows = {QtCore.Qt.Key_Up: "A", QtCore.Qt.Key_Down: "B", QtCore.Qt.Key_Right: "C", QtCore.Qt.Key_Left: "D"}
         seq = None
         if key in arrows:

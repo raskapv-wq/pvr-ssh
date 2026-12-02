@@ -14,6 +14,7 @@ from .files import FilesPanel
 from . import token as rt
 from . import keyinstall as ki
 from . import updater
+from . import scanner
 from .store import AUTH_KEY, AUTH_PASSWORD, AUTH_TOKEN, KEYS, KIND_MIKROTIK, KIND_SSH, Host, Store
 from .terminal import TerminalWidget
 
@@ -204,6 +205,196 @@ class HostDialog(QtWidgets.QDialog):
         h.note = self.e_note.text().strip()
         self.store.upsert(h)
         self.accept()
+
+
+# ======================================================================= сканирование сети
+class _ScanSig(QtCore.QObject):
+    found = QtCore.Signal(object)
+    progress = QtCore.Signal(int, int)
+    done = QtCore.Signal()
+
+
+class ScanDialog(QtWidgets.QDialog):
+    """Ищет в подсети адреса с открытым портом SSH и добавляет выбранные в список."""
+
+    def __init__(self, store: Store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Сканирование сети")
+        self.resize(900, 640)
+        self.scan = None
+        self.added = 0
+        v = QtWidgets.QVBoxLayout(self)
+        f = QtWidgets.QFormLayout()
+        self.e_net = QtWidgets.QComboBox()
+        self.e_net.setEditable(True)
+        nets = scanner.local_networks()
+        self.e_net.addItems(nets or ["192.168.1.0/24"])
+        self.e_net.setToolTip("Подсеть (192.168.1.0/24), диапазон (10.0.0.1-50) или несколько через запятую")
+        f.addRow("Сеть", self.e_net)
+        self.e_port = QtWidgets.QLineEdit("22")
+        self.e_port.setToolTip("Можно несколько портов через запятую, например 22, 10022")
+        f.addRow("Порты SSH", self.e_port)
+        v.addLayout(f)
+        r = QtWidgets.QHBoxLayout()
+        self.b_go = QtWidgets.QPushButton("Сканировать", objectName="primary")
+        self.b_go.clicked.connect(self.toggle)
+        self.bar = QtWidgets.QProgressBar()
+        self.bar.setFormat("%v из %m")
+        self.l_st = QtWidgets.QLabel("", objectName="muted")
+        r.addWidget(self.b_go)
+        r.addWidget(self.bar, 1)
+        r.addWidget(self.l_st)
+        v.addLayout(r)
+        self.tbl = QtWidgets.QTableWidget(0, 5)
+        self.tbl.setHorizontalHeaderLabels(["", "Адрес", "Что это", "Имя в сети", "Ответ сервера"])
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        self.tbl.setColumnWidth(0, 30)
+        self.tbl.setColumnWidth(1, 160)
+        self.tbl.setColumnWidth(2, 140)
+        self.tbl.setColumnWidth(3, 200)
+        self.tbl.verticalHeader().hide()
+        self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        v.addWidget(self.tbl, 1)
+        g = QtWidgets.QHBoxLayout()
+        g.addWidget(QtWidgets.QLabel("Группа:"))
+        self.e_group = QtWidgets.QComboBox()
+        self.e_group.setEditable(True)
+        self.e_group.addItems(["Найдено при сканировании"] + [x for x in store.groups() if x != "Найдено при сканировании"])
+        g.addWidget(self.e_group, 1)
+        g.addWidget(QtWidgets.QLabel("Пользователь:"))
+        self.e_user = QtWidgets.QLineEdit("root")
+        self.e_user.setFixedWidth(160)
+        self.e_user.setToolTip("Для MikroTik, если поле оставить root, будет подставлен admin")
+        g.addWidget(self.e_user)
+        g.addWidget(QtWidgets.QLabel("Вход:"))
+        self.e_auth = QtWidgets.QComboBox()
+        self.e_auth.addItem("Ключ из файла", AUTH_KEY)
+        self.e_auth.addItem("Рутокен", AUTH_TOKEN)
+        self.e_auth.addItem("Пароль", AUTH_PASSWORD)
+        g.addWidget(self.e_auth)
+        v.addLayout(g)
+        b = QtWidgets.QHBoxLayout()
+        a1 = QtWidgets.QPushButton("Отметить все", objectName="ghost")
+        a1.clicked.connect(lambda: self._mark_all(True))
+        a2 = QtWidgets.QPushButton("Снять все", objectName="ghost")
+        a2.clicked.connect(lambda: self._mark_all(False))
+        b.addWidget(a1)
+        b.addWidget(a2)
+        b.addStretch(1)
+        self.b_add = QtWidgets.QPushButton("Добавить отмеченные", objectName="primary")
+        self.b_add.clicked.connect(self.add_selected)
+        close = QtWidgets.QPushButton("Закрыть", objectName="ghost")
+        close.clicked.connect(self.reject)
+        b.addWidget(self.b_add)
+        b.addWidget(close)
+        v.addLayout(b)
+        self.sig = _ScanSig()
+        self.sig.found.connect(self._found)
+        self.sig.progress.connect(lambda d, t: (self.bar.setMaximum(t), self.bar.setValue(d)))
+        self.sig.done.connect(self._done)
+        self.rows: list[dict] = []
+        self.known = {(h.host, int(h.port)) for h in store.hosts}
+
+    def toggle(self):
+        if self.scan:
+            self.scan.stop.set()
+            self.b_go.setEnabled(False)
+            self.l_st.setText("останавливаю…")
+            return
+        try:
+            ips = scanner.parse_targets(self.e_net.currentText())
+            ports = scanner.parse_ports(self.e_port.text())
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Сканирование", str(e))
+            return
+        if not ips:
+            return
+        if len(ips) * len(ports) > 4096 and QtWidgets.QMessageBox.question(
+                self, "Сканирование", f"Будет проверено {len(ips) * len(ports)} адресов/портов — это может занять несколько минут. "
+                "Продолжить?") != QtWidgets.QMessageBox.Yes:
+            return
+        self.tbl.setRowCount(0)
+        self.rows = []
+        self.scan = scanner.Scan(ips, ports)
+        self.bar.setMaximum(len(self.scan.jobs))
+        self.bar.setValue(0)
+        self.b_go.setText("Остановить")
+        self.l_st.setText("ищу…")
+        self.scan.run(self.sig.found.emit, self.sig.progress.emit, self.sig.done.emit)
+
+    def _found(self, r):
+        known = (r["ip"], r["port"]) in self.known
+        self.rows.append(r)
+        i = self.tbl.rowCount()
+        self.tbl.insertRow(i)
+        chk = QtWidgets.QTableWidgetItem()
+        chk.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+        chk.setCheckState(QtCore.Qt.Unchecked if known else QtCore.Qt.Checked)
+        self.tbl.setItem(i, 0, chk)
+        addr = r["ip"] + ("" if r["port"] == 22 else f":{r['port']}")
+        self.tbl.setItem(i, 1, QtWidgets.QTableWidgetItem(addr + ("  (уже в списке)" if known else "")))
+        self.tbl.setItem(i, 2, QtWidgets.QTableWidgetItem(r["kind"]))
+        self.tbl.setItem(i, 3, QtWidgets.QTableWidgetItem(r["name"]))
+        self.tbl.setItem(i, 4, QtWidgets.QTableWidgetItem(r["banner"]))
+        if known:
+            for c in range(1, 5):
+                self.tbl.item(i, c).setForeground(QtGui.QColor(theme.MUT))
+        self.l_st.setText(f"найдено: {len(self.rows)}")
+
+    def _done(self):
+        stopped = self.scan and self.scan.stop.is_set()
+        self.scan = None
+        self.b_go.setEnabled(True)
+        self.b_go.setText("Сканировать")
+        self.l_st.setText(("остановлено" if stopped else "готово") + f" · найдено: {len(self.rows)}")
+        self.tbl.sortItems(1)
+        order = {self.tbl.item(i, 1).text().split()[0]: i for i in range(self.tbl.rowCount())}
+        self.rows.sort(key=lambda r: order.get(r["ip"] + ("" if r["port"] == 22 else f":{r['port']}"), 0))
+
+    def _mark_all(self, on: bool):
+        for i in range(self.tbl.rowCount()):
+            self.tbl.item(i, 0).setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
+
+    def add_selected(self):
+        group = self.e_group.currentText().strip() or "Найдено при сканировании"
+        user = self.e_user.text().strip() or "root"
+        auth = self.e_auth.currentData()
+        key = next((os.path.join(KEYS, n) for n in ("id_ed25519", "id_ecdsa", "id_rsa")
+                    if os.path.exists(os.path.join(KEYS, n))), "")
+        n = 0
+        for i in range(self.tbl.rowCount()):
+            if self.tbl.item(i, 0).checkState() != QtCore.Qt.Checked:
+                continue
+            addr = self.tbl.item(i, 1).text().split()[0]
+            ip, _, port = addr.partition(":")
+            port = int(port or 22)
+            if (ip, port) in self.known:
+                continue
+            kind = self.tbl.item(i, 2).text()
+            name = self.tbl.item(i, 3).text().split(".")[0] or ip
+            mt = kind == "MikroTik"
+            self.store.hosts.append(Host(name=name, host=ip, port=port, group=group,
+                                         user=("admin" if mt and user == "root" else user), auth=auth,
+                                         key_path=key if auth == AUTH_KEY else "",
+                                         kind=KIND_MIKROTIK if mt else KIND_SSH, sftp=not mt,
+                                         note=f"найден сканированием: {kind}"))
+            self.known.add((ip, port))
+            self.tbl.item(i, 0).setCheckState(QtCore.Qt.Unchecked)
+            self.tbl.item(i, 1).setText(addr + "  (добавлен)")
+            n += 1
+        if n:
+            self.store.save()
+            self.added += n
+        QtWidgets.QMessageBox.information(self, "Сканирование", f"Добавлено в группу «{group}»: {n}." if n else
+                                          "Ничего не отмечено (или уже есть в списке).")
+
+    def reject(self):
+        if self.scan:
+            self.scan.stop.set()
+        super().reject()
 
 
 # ======================================================================= сессия
@@ -508,7 +699,13 @@ class MainWindow(QtWidgets.QWidget):
         self.search = QtWidgets.QLineEdit()
         self.search.setPlaceholderText("🔍  Поиск сервера…")
         self.search.textChanged.connect(self.fill_tree)
-        sl.addWidget(self.search)
+        sr = QtWidgets.QHBoxLayout()
+        sr.addWidget(self.search, 1)
+        self.b_scan = QtWidgets.QPushButton("⌕ Сеть", objectName="ghost")
+        self.b_scan.setToolTip("Сканировать подсеть: найти серверы с открытым SSH и добавить их в список")
+        self.b_scan.clicked.connect(self.scan_network)
+        sr.addWidget(self.b_scan)
+        sl.addLayout(sr)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(14)
@@ -536,10 +733,12 @@ class MainWindow(QtWidgets.QWidget):
         ml = QtWidgets.QVBoxLayout(mw)
         ml.setContentsMargins(12, 10, 12, 8)
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.setTabsClosable(True)
+        self.tabs.setTabsClosable(False)          # свой крестик (стандартный в теме обрезается)
         self.tabs.setMovable(True)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.tabBar().setStyleSheet("QTabBar::tab { padding:8px 10px 8px 16px; min-width:90px; }")
+        self.tabs.tabBar().installEventFilter(self)
         empty = QtWidgets.QLabel("Выберите сервер слева двойным кликом")
         empty.setAlignment(QtCore.Qt.AlignCenter)
         empty.setStyleSheet(f"color:{theme.MUT}; font-size:15px;")
@@ -628,11 +827,14 @@ class MainWindow(QtWidgets.QWidget):
             a_dup = m.addAction("Дублировать")
             a_del = m.addAction("Удалить")
         a_new = m.addAction("Новое подключение…")
+        a_scan = m.addAction("Сканировать сеть…")
         act = m.exec(self.tree.viewport().mapToGlobal(pos))
         if not act:
             return
         if act == a_new:
             return self.new_host()
+        if act == a_scan:
+            return self.scan_network()
         if not hid:
             return
         if act == a_open:
@@ -656,6 +858,23 @@ class MainWindow(QtWidgets.QWidget):
                 self.store.delete(hid)
                 self.fill_tree()
 
+    def eventFilter(self, obj, ev):
+        # закрыть вкладку щелчком колёсика
+        if obj is self.tabs.tabBar() and ev.type() == QtCore.QEvent.MouseButtonRelease \
+                and ev.button() == QtCore.Qt.MiddleButton:
+            i = obj.tabAt(ev.position().toPoint())
+            if i >= 0:
+                self.close_tab(i)
+                return True
+        return super().eventFilter(obj, ev)
+
+    def scan_network(self):
+        d = ScanDialog(self.store, self)
+        d.exec()
+        if d.added:
+            self.fill_tree()
+            self.check_all()
+
     def new_host(self):
         if HostDialog(self.store, None, self).exec():
             self.fill_tree()
@@ -669,6 +888,16 @@ class MainWindow(QtWidgets.QWidget):
             return
         s = Session(h, self.store)
         i = self.tabs.addTab(s, h.name)
+        x = QtWidgets.QToolButton()
+        x.setIcon(QtGui.QIcon(os.path.join(assets(), "tab_close.svg")))
+        x.setIconSize(QtCore.QSize(14, 14))
+        x.setFixedSize(22, 22)
+        x.setToolTip("Закрыть вкладку (Ctrl+Shift+W, или щелчок колёсиком по вкладке)")
+        x.setCursor(QtCore.Qt.PointingHandCursor)
+        x.setStyleSheet(f"QToolButton{{border:none;border-radius:5px;margin-left:8px;background:transparent}}"
+                        f"QToolButton:hover{{background:{theme.BAD}}}")
+        x.clicked.connect(lambda _=False, s=s: self.close_tab(self.tabs.indexOf(s)))
+        self.tabs.tabBar().setTabButton(i, QtWidgets.QTabBar.RightSide, x)
         s.status.connect(lambda txt, s=s: self._set_status(s, txt))
         self.tabs.setCurrentIndex(i)
         self.empty.hide()
